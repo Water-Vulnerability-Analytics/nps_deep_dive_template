@@ -1,0 +1,242 @@
+---
+title: "07 Hazards"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+---
+
+> **What this stage does.** Rates the hazards that can disrupt the supply
+> besides average water availability: wildfire, drought, intense storms and
+> high flows, and cold.
+>
+> **Why.** A burned watershed delivers ash and sediment to an intake; drought
+> lowers flow when demand is high; extreme 3-day storms bring turbidity and
+> damage; cold days freeze exposed pipes.
+>
+> **Uses:** stages 01, 03 and 04, and shared datasets in the WaVA data folder
+> (`all/usfs_fire`, NLCD 2021, interagency fire perimeters). **Produces:**
+> `stages/07_hazards.rds`. Each section is a module that can be switched off in
+> `park.yml`. The wildfire section reads national rasters and can take several
+> minutes on the first run.
+
+```{r setup, include = FALSE}
+source(here::here("R", "setup.R"))
+start_stage("07_hazards")
+load_stage("01_site_supply")   # aoi, modules
+load_stage("03_climate_wbm")   # selected_cfs, future_differentials, climate
+load_stage("04_routing")       # supply_daily, supply_monthly
+```
+
+## Step 1. Wildfire (module: fire)
+
+**Pyrome.** Fire projections are reported by pyrome, a region with similar
+fire regimes. The AOI's pyrome sets the comparison area.
+
+```{r fire_data, eval = modules$fire}
+fire_dir <- wava_data_path("all", "usfs_fire")
+aoi_5070 <- sf::st_transform(aoi, 5070)
+
+pyromes <- sf::read_sf(file.path(fire_dir, "Pyromes-RDS-2020-0020", "Data", "Pyromes_CONUS_20200206.shp")) |>
+  sf::st_make_valid()
+pyromes <- sf::st_filter(pyromes, sf::st_transform(sf::st_buffer(aoi_5070, 500), sf::st_crs(pyromes)))
+log_decision("fire_pyrome", paste(pyromes$NAME, collapse = "; "), "pyromes intersecting the AOI (500 m buffer)")
+```
+
+**Current hazard.** Wildfire Hazard Potential (WHP, Dillon 2023) rates every
+270 m cell from very low to very high. The template reports the share of the
+AOI rated High or Very High (≤ 5% = Low, ≤ 50% = Moderate, otherwise High, as
+in the other deep dives), where the AOI ranks within its pyrome, how much of
+it is forested, and how much has burned in the recorded fire history.
+
+```{r whp, eval = modules$fire}
+# --- 1. Share of the AOI rated High or Very High WHP (classes 4-5) -----------
+whp_cls <- terra::rast(file.path(fire_dir, "whp2023_GeoTIF", "whp2023_cls_conus.tif"))
+whp_aoi <- terra::crop(whp_cls, terra::vect(aoi_5070), mask = TRUE, touches = TRUE)
+pct_whp_high <- 100 * as.numeric(terra::global(whp_aoi %in% c(4, 5), "mean", na.rm = TRUE))
+whp_rating <- dplyr::case_when(pct_whp_high <= 5 ~ "Low", pct_whp_high <= 50 ~ "Moderate", TRUE ~ "High")
+
+# --- 2. Where the AOI ranks in its pyrome (percentile of continuous WHP) -----
+whp_cnt <- terra::rast(file.path(fire_dir, "whp2023_GeoTIF", "whp2023_cnt_conus.tif"))
+whp_pyr <- terra::crop(whp_cnt, terra::vect(sf::st_transform(pyromes, 5070)), mask = TRUE)
+pyr_vals <- terra::values(whp_pyr, na.rm = TRUE)
+aoi_vals <- terra::values(terra::crop(whp_cnt, terra::vect(aoi_5070), mask = TRUE, touches = TRUE), na.rm = TRUE)
+whp_percentile <- 100 * mean(stats::ecdf(pyr_vals)(aoi_vals))
+
+# --- 3. Forest cover (NLCD 2021 classes 41-43) -------------------------------
+nlcd <- terra::rast(wava_data_path("all", "nlcd_2021_land_cover_l48_20230630", "nlcd_2021_land_cover_l48_20230630.img"))
+nlcd_aoi <- terra::crop(nlcd, terra::vect(sf::st_transform(aoi, terra::crs(nlcd))), mask = TRUE)
+pct_forest <- 100 * as.numeric(terra::global(nlcd_aoi %in% c(41, 42, 43), "mean", na.rm = TRUE))
+
+# --- 4. Past fires within 5 km, and the share of the AOI that has burned -----
+perims_path <- wava_data_path("all", "InterAgencyFirePerimeterHistory_All_Years_View",
+                              "InterAgencyFirePerimeterHistory_All_Years_View.shp")
+perim_crs <- sf::st_crs(sf::read_sf(perims_path, query = "SELECT * FROM InterAgencyFirePerimeterHistory_All_Years_View LIMIT 0"))
+aoi_wkt <- sf::st_as_text(sf::st_geometry(sf::st_transform(sf::st_buffer(aoi_5070, 5000), perim_crs))[[1]])
+fires <- sf::read_sf(perims_path, wkt_filter = aoi_wkt) |> sf::st_make_valid()
+pct_burned <- if (nrow(fires) == 0) 0 else
+  100 * as.numeric(sf::st_area(sf::st_intersection(sf::st_union(sf::st_transform(fires, 5070)), sf::st_geometry(aoi_5070)))) /
+  as.numeric(sf::st_area(aoi_5070))
+
+fire_summary <- tibble::tibble(
+  pct_aoi_whp_high_very_high = round(pct_whp_high, 1), wildfire_sensitivity = whp_rating,
+  aoi_whp_percentile_in_pyrome = round(whp_percentile, 1), pct_aoi_forested = round(pct_forest, 1),
+  pct_aoi_burned_since_records = round(pct_burned, 1), n_fires_within_5km = nrow(fires))
+save_table(fire_summary, "fire_summary")
+knitr::kable(fire_summary)
+```
+
+**Future fire probability.** Gao et al. (2021) projected the annual
+probability of fire in each pyrome under each climate model. Each grey point is
+one projection; the coloured points are the two futures used in this report.
+
+```{r gao, eval = modules$fire}
+gao_dir <- file.path(fire_dir, "fire_projections_gao_2021")
+crosswalk <- readr::read_csv(file.path(gao_dir, "gcm_crosswalk.csv"), show_col_types = FALSE)
+fp_hist <- readr::read_csv(file.path(gao_dir, "tables3-fireprob-hist.csv"), show_col_types = FALSE) |>
+  dplyr::select(PYROME, GridMet)
+read_mid <- function(f, rcp) readr::read_csv(file.path(gao_dir, f), show_col_types = FALSE) |>
+  tidyr::pivot_longer(-PYROME, names_to = "gao") |>
+  dplyr::left_join(crosswalk, by = "gao") |>
+  dplyr::mutate(GCM = paste0(GCM, ".", rcp))
+fire_prob <- dplyr::bind_rows(read_mid("tables12-45-midcentury.csv", "rcp45"),
+                              read_mid("tables6-85-midcentury.csv", "rcp85")) |>
+  dplyr::filter(PYROME %in% pyromes$PYROME) |>
+  dplyr::left_join(fp_hist, by = "PYROME") |>
+  dplyr::mutate(delta_fp_pct = 100 * (value - GridMet) / GridMet) |>
+  dplyr::left_join(future_differentials |> dplyr::select(GCM, mean_runoff_in), by = "GCM")
+
+fire_prob_selected <- fire_prob |> dplyr::inner_join(selected_cfs, by = "GCM") |>
+  dplyr::select(PYROME, CF, GCM, hist_fire_prob = GridMet, midcentury_fire_prob = value, delta_fp_pct)
+save_table(fire_prob_selected, "fire_probability_selected_cfs")
+knitr::kable(fire_prob_selected, digits = 4)
+
+ggplot(fire_prob, aes(mean_runoff_in, delta_fp_pct)) +
+  geom_point(color = "grey50") +
+  geom_point(data = dplyr::inner_join(fire_prob, selected_cfs, by = "GCM"), aes(color = CF), size = 4) +
+  geom_smooth(method = "lm", color = "black", se = FALSE) + scale_color_cf() +
+  labs(x = "Projected mean annual runoff (in)", y = "Change in fire probability (%)",
+       title = "Gao et al. (2021) mid-century fire probability") + theme_wsva()
+```
+
+## Step 2. Drought: SPEI-6 (module: spei)
+
+The Standardized Precipitation-Evapotranspiration Index compares the water
+balance (precipitation minus potential evapotranspiration, from the WBM) over
+the past 6 months with the historical baseline. 0 is normal; -1, -1.5 and -2
+mark moderate, severe and extreme drought. Each future is appended to the
+historical record so it is measured against the same baseline.
+
+```{r spei, eval = modules$spei}
+monthly_bal <- supply_monthly |>
+  dplyr::mutate(balance = precip_in_wbm - pet_in_wbm, year = lubridate::year(ym)) |>
+  dplyr::arrange(CF, ym)
+calc_spei_cf <- function(cf) {
+  d <- monthly_bal |> dplyr::filter(CF %in% c("Historical", cf)) |> dplyr::arrange(ym)
+  d$spei <- as.numeric(SPEI::spei(stats::ts(d$balance, start = c(lubridate::year(d$ym[1]), lubridate::month(d$ym[1])), frequency = 12),
+                                  scale = 6, ref.start = c(hist_yrs[1], 1), ref.end = c(hist_yrs[2], 12), verbose = FALSE)$fitted)
+  d
+}
+futures <- setdiff(unique(monthly_bal$CF), "Historical")
+spei_runs <- lapply(futures, calc_spei_cf)
+spei_df <- dplyr::bind_rows(dplyr::filter(spei_runs[[1]], CF == "Historical"),
+                            purrr::map_dfr(spei_runs, ~ dplyr::filter(.x, CF != "Historical"))) |>
+  dplyr::mutate(spei = pmin(pmax(spei, -3), 3))
+
+max_run <- function(x) { r <- rle(x); if (any(r$values)) max(r$lengths[r$values]) else 0 }
+spei_stats <- spei_df |>
+  dplyr::filter((CF == "Historical" & in_hist(year)) | (CF != "Historical" & in_fut(year))) |>
+  tidyr::drop_na(spei) |>
+  dplyr::group_by(CF) |>
+  dplyr::summarize(months = dplyr::n(),
+                   pct_moderate = 100 * mean(spei <= -1), pct_severe = 100 * mean(spei <= -1.5),
+                   pct_extreme = 100 * mean(spei <= -2),
+                   longest_moderate_months = max_run(spei <= -1), longest_severe_months = max_run(spei <= -1.5),
+                   mean_spei = mean(spei), .groups = "drop")
+save_table(spei_stats, "spei_stats")
+knitr::kable(spei_stats, digits = 2)
+
+spei_fig <- ggplot(spei_df |> dplyr::filter(year > spinup_yr), aes(ym, spei, fill = spei < 0)) +
+  geom_col(width = 31) + facet_wrap(~CF, ncol = 1) +
+  geom_hline(yintercept = c(-1, -1.5, -2), linetype = "dotted") +
+  scale_fill_manual(values = c(`TRUE` = nps_pal$red, `FALSE` = nps_pal$blue), guide = "none") +
+  labs(x = "", y = "SPEI-6") + theme_wsva()
+save_fig(spei_fig, "spei", height = 6)
+spei_fig
+```
+
+## Step 3. 3-day extremes (module: extremes)
+
+An event is a 3-day total at or above the historical 99th percentile, for
+precipitation and for discharge at the intake. More events, or bigger ones,
+mean more turbidity and infrastructure risk.
+
+```{r extremes, eval = modules$extremes}
+extreme_events <- function(var, label) {
+  d <- supply_daily |>
+    dplyr::group_by(CF) |>
+    dplyr::arrange(date, .by_group = TRUE) |>
+    dplyr::mutate(roll3 = data.table::frollsum(.data[[var]], 3, align = "center")) |>
+    dplyr::ungroup() |>
+    dplyr::filter(!is.na(roll3))
+  q99 <- d |> dplyr::filter(CF == "Historical", in_hist(year), roll3 > 0) |> dplyr::pull(roll3) |> stats::quantile(0.99)
+  counts <- d |>
+    dplyr::group_by(CF, year) |>
+    dplyr::summarize(n_high = sum(roll3 >= q99), max_3day = max(roll3), .groups = "drop")
+  stats <- counts |>
+    dplyr::filter((CF == "Historical" & in_hist(year)) | (CF != "Historical" & in_fut(year))) |>
+    dplyr::group_by(CF) |>
+    dplyr::summarize(events_per_year = mean(n_high), max_3day = max(max_3day), .groups = "drop") |>
+    dplyr::mutate(freq_ratio = events_per_year / events_per_year[CF == "Historical"],
+                  pct_change_max = 100 * (max_3day - max_3day[CF == "Historical"]) / max_3day[CF == "Historical"],
+                  variable = label, threshold_p99 = as.numeric(q99))
+  list(counts = counts, stats = stats)
+}
+ext_precip <- extreme_events("precip_in_wbm", "3-day precipitation (in)")
+ext_flow   <- extreme_events("discharge_cfs", "3-day discharge (cfs-days)")
+extremes_stats <- dplyr::bind_rows(ext_precip$stats, ext_flow$stats)
+save_table(extremes_stats, "extremes_stats")
+knitr::kable(extremes_stats, digits = 2)
+
+ext_fig <- dplyr::bind_rows(ext_precip$counts |> dplyr::mutate(variable = "Precipitation"),
+                            ext_flow$counts   |> dplyr::mutate(variable = "Discharge")) |>
+  dplyr::filter(year > spinup_yr) |>
+  ggplot(aes(year, n_high, fill = CF)) + geom_col(position = "dodge") +
+  facet_grid(variable ~ CF, scales = "free_x", space = "free_x") + scale_fill_cf() +
+  labs(x = "", y = "3-day events ≥ historical p99") + theme_wsva()
+save_fig(ext_fig, "extremes", height = 5)
+ext_fig
+```
+
+## Step 4. Cold days (module: cold_days)
+
+Days with a minimum temperature at or below 0 °C at the coldest grid cell,
+and the coldest temperature of each year.
+
+```{r cold_days, eval = modules$cold_days}
+cold <- dplyr::bind_rows(
+  clim_hist |> dplyr::mutate(CF = "Historical"),
+  clim_fut_selected |> dplyr::inner_join(selected_cfs, by = "GCM")) |>
+  dplyr::group_by(CF, date) |>
+  dplyr::summarize(tmin_C = min(tmin_C), .groups = "drop") |>
+  dplyr::mutate(year = lubridate::year(date)) |>
+  dplyr::filter((CF == "Historical" & in_hist(year)) | (CF != "Historical" & in_fut(year))) |>
+  dplyr::group_by(CF, year) |>
+  dplyr::summarize(freeze_days = sum(tmin_C <= 0), min_C = min(tmin_C), .groups = "drop")
+cold_stats <- cold |> dplyr::group_by(CF) |>
+  dplyr::summarize(mean_freeze_days = mean(freeze_days), mean_annual_min_C = mean(min_C), .groups = "drop")
+save_table(cold_stats, "cold_days_stats")
+knitr::kable(cold_stats, digits = 1)
+```
+
+## Decisions made in this stage
+
+```{r decisions}
+show_decisions()
+```
+
+```{r save, include = FALSE}
+keep <- c("fire_summary", "fire_prob_selected", "spei_stats", "extremes_stats", "cold_stats")
+for (k in keep) if (!exists(k)) assign(k, NULL)
+do.call(save_stage, c(list(stage = "07_hazards"), mget(keep)))
+```

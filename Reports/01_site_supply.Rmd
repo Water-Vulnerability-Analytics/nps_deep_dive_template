@@ -1,0 +1,259 @@
+---
+title: "01 Site and supply"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+---
+
+> **What this stage does.** Finds the water system in the water systems
+> database, draws the area that drains to its intake (the *area of interest*,
+> AOI), and picks the USGS stream gauge used later to check the models
+> against real streamflow.
+>
+> **Why.** Every later number (climate, runoff, supply) is calculated for the
+> AOI, so the AOI has to be the land that actually feeds the supply. The gauge
+> is how we test that the water balance model gives realistic flow.
+>
+> **Uses:** `system_id` in `config/park.yml`. **Produces:** `stages/01_site_supply.rds`
+> (boundary, supply points, AOI, gauge, tank size, module switches).
+>
+> **Helpers used** (in `R/site.R`): `system_supply_points()`, `supply_aoi()`,
+> `rank_gauges()`, `resolve_modules()`. **Choices made here** are listed in
+> the table at the end and saved to `tables/decisions.csv`.
+
+```{r setup, include = FALSE}
+# Load packages, read config/park.yml, find the system and create output folders
+source(here::here("R", "setup.R"))
+start_stage("01_site_supply")
+```
+
+## Step 1. The water system
+
+The water systems database has one row per source (well, spring, intake) of
+each system. Here we keep the rows for `system_id`.
+
+```{r system}
+# --- 1. Record the input -----------------------------------------------------
+log_decision("system_id", cfg$system_id, "required input")
+log_decision("park_unit", park_code, "park_unit in the water systems database")
+
+# --- 2. Show the database rows for this system -------------------------------
+system_rows |>
+  sf::st_drop_geometry() |>
+  dplyr::select(water_system_name, classification, active, seasonal, source_type,
+                source_name, storage_capacity_gallons, pws_number,
+                state_water_rights_id, location_confidence) |>
+  knitr::kable()
+```
+
+**Database description:** `r system_rows$description[1]`
+
+## Step 2. Park boundary and the park's other systems
+
+```{r boundary}
+# --- 1. Park boundary (NPS IRMA) ---------------------------------------------
+park_boundary <- cache_download("park_boundary", get_park_boundary(park = park_code)) |>
+  sf::st_transform(4326)
+state  <- log_decision("state", park_boundary$STATE[1], "NPS boundary STATE field")
+region <- park_boundary$REGION[1]
+
+# --- 2. GCM skill region, used in stage 03 to rank climate models ------------
+skill_region <- decide("cfs_skill_region", cfg$cfs$skill_region,
+  "NPS region: PW -> PWR, IM -> SWR, SE -> SER, otherwise mean",
+  dplyr::case_when(grepl("^P", region) ~ "PWR", grepl("^I", region) ~ "SWR",
+                   grepl("^S", region) ~ "SER", TRUE ~ "mean"))
+
+# --- 3. Map: every system in the park unit, with this one highlighted ---------
+park_sources <- wsd_all |>
+  dplyr::filter(park_unit == park_code) |>
+  sf::st_drop_geometry() |>
+  tidyr::drop_na(source_longitude, source_latitude) |>
+  sf::st_as_sf(coords = c("source_longitude", "source_latitude"), crs = 4326)
+
+mapview::mapview(park_boundary, col.regions = "seagreen", alpha.regions = 0.1, layer.name = park_code) +
+  mapview::mapview(park_sources, zcol = "water_system_name", layer.name = "All systems", legend = FALSE) +
+  mapview::mapview(dplyr::filter(park_sources, wsd_system_id == cfg$system_id),
+                   col.regions = "yellow", cex = 10, lwd = 4, layer.name = system_name)
+```
+
+## Step 3. Supply points and source type
+
+The source type decides how the AOI is drawn: a surface intake gets the
+watershed above it, while a spring or well gets a buffer around it.
+
+```{r supply}
+# --- 1. Supply points with coordinates (hauled water is dropped) -------------
+supply <- system_supply_points(system_rows)
+
+# --- 2. Surface, spring or groundwater ---------------------------------------
+kind <- log_decision("supply_kind", supply_kind(supply$source_type),
+                     "from source_type: river/stream or lake = surface, spring, otherwise groundwater")
+
+supply |>
+  sf::st_drop_geometry() |>
+  dplyr::select(source_type, source_name, source_longitude, source_latitude, location_confidence) |>
+  knitr::kable()
+```
+
+## Step 4. Area of interest (AOI)
+
+For a surface intake the AOI is the NHDPlus basin upstream of the stream
+reach that contains the intake (from the USGS NLDI service). The USGS service
+that cuts the basin at the exact intake point is down (package issue E2), so
+the AOI can include a small area just below the intake.
+
+```{r aoi}
+# --- 1. Which method (park.yml can override) ---------------------------------
+aoi_method <- decide("aoi_method", cfg$aoi$method,
+  "surface water = NLDI comid basin of the intake reach; spring/groundwater = buffer",
+  if (kind == "surface") "nldi_comid" else "buffer")
+
+# --- 2. Draw the AOI ---------------------------------------------------------
+aoi <- cache_download(paste0("aoi_", aoi_method),
+  supply_aoi(supply, kind, method = aoi_method, buffer_m = cfg$aoi$buffer_m, file = cfg$aoi$file))
+log_decision("aoi_area_km2", round(aoi$area_km2, 2), "area of the AOI")
+
+# --- 3. Stream network around the AOI (NHDPlus flowlines) --------------------
+flowlines <- cache_download("flowlines",
+  nhdplusTools::get_nhdplus(AOI = sf::st_as_sfc(sf::st_bbox(sf::st_buffer(sf::st_transform(aoi, 5070), 5000))) |>
+                              sf::st_transform(4326),
+                            realization = "flowline"))
+
+mapview::mapview(aoi, col.regions = pal$lightblue, layer.name = paste0("AOI (", round(aoi$area_km2, 1), " km²)")) +
+  mapview::mapview(flowlines, color = "steelblue", layer.name = "Streams", legend = FALSE) +
+  mapview::mapview(supply, col.regions = "tomato", layer.name = "Intake")
+```
+
+## Step 5. Gauge for calibration
+
+**Why a gauge?** The water balance model (stage 03) turns climate into runoff,
+but it has a snowmelt setting and the routing model (stage 04) has timing
+settings that must be fitted to real streamflow. Few supplies have their own
+gauge, so the template uses the nearest suitable USGS gauge and transfers its
+fitted settings to the AOI.
+
+**Rule:** the nearest gauge with daily discharge, at least
+`r cfg$gauge$min_years` complete water years overlapping the historical model
+run (`r hist_yrs[1]`–`r hist_end`) and a basin no larger than
+`r cfg$gauge$max_area_km2` km², within `r cfg$gauge$max_dist_km` km.
+
+```{r gauge}
+# --- 1. Rank nearby gauges ----------------------------------------------------
+gauge_candidates <- cache_download("gauge_candidates",
+  rank_gauges(supply[1, ], cfg$gauge$max_dist_km, cfg$gauge$min_years,
+              cfg$gauge$max_area_km2, run_years = c(hist_yrs[1], hist_end)))
+
+gauge_candidates |>
+  sf::st_drop_geometry() |>
+  dplyr::select(site_no, station_nm, dist_km, area_km2, begin_date, end_date, overlap_wy, eligible) |>
+  utils::head(10) |>
+  knitr::kable(digits = 1)
+
+# --- 2. Pick the first eligible gauge (park.yml can override) -----------------
+gauge_site <- decide("gauge_site_no", cfg$gauge$site_no,
+  "nearest eligible gauge (see the table above)",
+  gauge_candidates$site_no[gauge_candidates$eligible][1])
+if (is.na(gauge_site)) stop("No eligible gauge found; widen the gauge settings in park.yml")
+
+gauge <- gauge_candidates |> dplyr::filter(site_no == gauge_site) |> dplyr::slice(1) |> sf::st_transform(4326)
+log_decision("gauge_name", gauge$station_nm, "USGS station name")
+
+# --- 3. The gauge's drainage basin -------------------------------------------
+# The NLDI basin runs to the outlet of the gauge's reach, so it can be larger
+# than the gauged area. Its shape is used for climate; flow is converted to
+# depth with the USGS drainage area.
+gauge_basin <- cache_download(paste0("gauge_basin_", gauge_site), nldi_finder(site_no = gauge_site)) |>
+  sf::st_transform(4326) |>
+  dplyr::mutate(area_km2 = as.numeric(units::set_units(sf::st_area(geometry), "km^2")))
+log_decision("gauge_basin_area_km2", round(gauge_basin$area_km2, 2), "NLDI basin of the gauge (used for climate)")
+gauge_area_km2 <- log_decision("gauge_area_km2", round(gauge$area_km2, 2),
+  "USGS drainage area (used to convert flow to depth)")
+
+mapview::mapview(dplyr::filter(sf::st_transform(gauge_candidates, 4326), eligible),
+                 col.regions = "grey60", layer.name = "Eligible gauges") +
+  mapview::mapview(gauge_basin, col.regions = pal$gold, layer.name = "Gauge basin") +
+  mapview::mapview(aoi, col.regions = pal$lightblue, layer.name = "AOI") +
+  mapview::mapview(gauge, col.regions = pal$gold, cex = 8, layer.name = paste("Gauge", gauge_site))
+```
+
+## Step 6. Tank size and share of park demand
+
+Demand (stage 05) is estimated from park-wide visitation, but a park can have
+many systems. As a placeholder, this system gets a share of park visitors
+equal to its share of the park unit's active storage capacity.
+
+```{r share}
+# --- 1. Active systems in the park unit and their storage ---------------------
+unit_systems <- wsd_all |>
+  sf::st_drop_geometry() |>
+  dplyr::filter(park_unit == park_code, active == "active") |>
+  dplyr::distinct(wsd_system_id, water_system_name, classification, storage_capacity_gallons) |>
+  dplyr::mutate(storage = suppressWarnings(as.numeric(storage_capacity_gallons)))
+
+# --- 2. Tank capacity and demand share (park.yml can override) ----------------
+tank_gal <- decide("tank_gal", cfg$tank_gal, "storage_capacity_gallons in the database",
+  suppressWarnings(as.numeric(system_rows$storage_capacity_gallons[1])))
+
+system_share <- decide("demand_system_share", cfg$demand$system_share,
+  "system's share of active storage among the park unit's systems (placeholder)",
+  round(tank_gal / sum(unit_systems$storage, na.rm = TRUE), 3))
+
+knitr::kable(unit_systems |> dplyr::select(-storage_capacity_gallons) |> dplyr::arrange(dplyr::desc(storage)))
+```
+
+## Step 7. Optional modules
+
+Analyses that do not apply to every system switch on or off here, from the
+source type and state. Any of them can be forced on or off in `park.yml`.
+
+```{r modules}
+modules <- resolve_modules(cfg$modules, kind, state, tank_gal)
+tibble::enframe(unlist(modules), "module", "runs") |> knitr::kable()
+```
+
+```{r pods, eval = modules$pods}
+# Water rights: only states whose get_pod_* function works (CO, UT, MT)
+pod_fun <- c(CO = "get_pod_colorado", UT = "get_pod_utah", MT = "get_water_rights_montana")[state]
+pods <- cache_download("pods", get(pod_fun)(park_boundary, 5000))
+pods_supply <- if (!is.na(system_rows$state_water_rights_id[1])) {
+  dplyr::filter(pods, dplyr::if_any(dplyr::everything(), ~ .x %in% system_rows$state_water_rights_id))
+} else pods[0, ]
+```
+
+## Step 8. Site map for the report
+
+```{r map, fig.height = 6}
+map_box <- sf::st_union(sf::st_geometry(aoi), sf::st_geometry(gauge_basin)) |>
+  sf::st_transform(5070) |> sf::st_buffer(3000) |> sf::st_transform(4326) |>
+  sf::st_bbox() |> sf::st_as_sfc()
+
+site_map <- ggplot() +
+  geom_sf(data = sf::st_intersection(park_boundary, map_box), fill = "forestgreen", alpha = 0.08, color = "forestgreen") +
+  geom_sf(data = gauge_basin, fill = pal$gold, alpha = 0.25, color = pal$gold) +
+  geom_sf(data = aoi, fill = pal$lightblue, alpha = 0.5, color = pal$darkblue) +
+  geom_sf(data = sf::st_intersection(sf::st_make_valid(flowlines), map_box), color = "steelblue", linewidth = 0.3) +
+  geom_sf(data = gauge, shape = 24, fill = pal$gold, size = 3) +
+  geom_sf(data = supply, shape = 21, fill = "tomato", size = 3) +
+  coord_sf(xlim = sf::st_bbox(map_box)[c(1, 3)], ylim = sf::st_bbox(map_box)[c(2, 4)]) +
+  labs(title = system_name,
+       subtitle = paste0("Supply AOI (blue, ", round(aoi$area_km2, 1), " km²) and gauge ",
+                         gauge_site, " basin (gold, ", round(gauge_basin$area_km2, 1), " km²)")) +
+  theme_wsva()
+save_fig(site_map, "site_map", height = 6)
+site_map
+```
+
+## Decisions made in this stage
+
+```{r decisions}
+show_decisions()
+```
+
+```{r save, include = FALSE}
+save_stage("01_site_supply",
+  park_boundary = park_boundary, state = state, region = region, skill_region = skill_region,
+  supply = supply, kind = kind, aoi = aoi, flowlines = flowlines,
+  gauge = gauge, gauge_site = gauge_site, gauge_basin = gauge_basin, gauge_area_km2 = gauge_area_km2,
+  tank_gal = tank_gal, system_share = system_share, modules = modules)
+```

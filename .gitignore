@@ -40,11 +40,17 @@ vignettes/*.pdf
 .Renviron
 .env
 
-# pkgdown site
-docs/
+# pkgdown site (not used; this repo keeps its notes in docs/, so docs/ is tracked)
 
 # translation temp files
 po/*~
 
 # RStudio Connect folder
 rsconnect/
+.positai
+
+tests/smoke_output/
+
+# Deep dive outputs: stage .rds files, caches, figures and tables for each park
+data/park/
+Reports/*.html

@@ -1,0 +1,75 @@
+# Deep dive configuration
+#
+# The only required input is `system_id`. Every other value has a default rule
+# (see docs/plan.md section 7). Leave a value as `auto` (or delete the line) to
+# use the rule; set it to override. Every rule that runs is written to
+# data/park/<PARK>/<system_id>/tables/decisions.csv.
+
+system_id: SEQU_WS_011          # wsd_system_id in the water systems database (Lodgepole)
+
+# Shared WaVA data folder (OneDrive). auto = option wava.data_dir or the
+# WAVA_DATA_DIR environment variable. Read only: the template never writes here.
+wava_data_dir: auto
+
+# Where stage outputs, caches, figures and tables go (gitignored).
+out_dir: data/park
+
+# Analysis windows (inclusive years). 1979 is the WBM spin-up year.
+windows:
+  spinup: 1979
+  hist: [1980, 2012]            # historical baseline
+  fut: [2035, 2064]             # mid-century future
+  hist_end: 2024                # last year of the gridMET run
+  fut_end: 2099                 # last year of the MACA run
+
+# Area of interest above the supply
+aoi:
+  method: auto                  # auto | nldi_comid | buffer | file
+  buffer_m: 1000                # radius used for groundwater and spring sources
+  file: null                    # path to a polygon (any format sf can read) when method = file
+
+# USGS gauge used to calibrate snowmelt and routing
+gauge:
+  site_no: auto                 # or a USGS site number, e.g. "11206820"
+  max_dist_km: 50
+  min_years: 5                  # complete water years overlapping the historical run
+  max_area_km2: 500
+
+# Water balance model
+wbm:
+  hock_coef: auto               # auto = grid search against the gauge; or a number
+  hock_grid: [1, 2, 3, 4, 5, 6]
+  PET_Method: Oudin
+
+# Runoff routing
+routing:
+  params: auto                  # auto = fit to the gauge; or tau_q, tau_s, vs below
+  tau_q: null
+  tau_s: null
+  vs: null
+  n_samples: 300                # random parameter sets tried before the final fit
+  n_behavioral: 10              # best sets used for the low/high envelope
+
+# Climate futures
+cfs:
+  skill_region: auto            # auto = from NPS region; or PWR, SWR, SER, mean
+
+# Demand
+demand:
+  use_per_visitor_gal: [0.84, 2.5]   # low, high (CEBR sources; mid = mean)
+  system_share: auto            # auto = share of active storage in the park unit; or 0-1
+  K_multipliers: [1.05, 1.25, 1.5]   # visitation ceiling as multiples of the observed maximum
+
+# Supply and demand
+tank_gal: auto                  # auto = storage_capacity_gallons in the database
+
+# Optional modules: auto decides from the source type and state; true/false overrides.
+modules:
+  noaa: auto                    # NOAA stations within 10 km
+  groundwater: auto             # NWIS groundwater levels (groundwater sources)
+  pods: auto                    # state water rights (CO, UT, MT only)
+  tank: auto                    # tank mass balance (when storage is known)
+  fire: true
+  spei: true
+  extremes: true
+  cold_days: true

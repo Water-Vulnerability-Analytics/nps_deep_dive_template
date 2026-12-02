@@ -1,0 +1,203 @@
+---
+title: "04 Runoff routing"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+---
+
+> **What this stage does.** Turns the WBM's daily runoff into streamflow at the
+> intake, with a low and high range.
+>
+> **Why.** The WBM says how much water leaves the soil each day, but not when
+> it reaches the stream. Some runs off within days (quick flow); some soaks in
+> and drains out over weeks to months (slow flow), which is what keeps the
+> stream running in late summer. The routing model,
+> `npswbm::runoff_routing_gw()`, splits runoff into a quick store and a slow
+> store that each drain at their own rate.
+>
+> **How.** The routing settings are fitted at the gauge, where flow is known,
+> using flow per unit area (inches/day), and then applied to the AOI's runoff.
+> If the gauge is on a different stream, this assumes the two basins respond
+> alike. The low/high range is the spread of the 10 best-fitting settings.
+>
+> **Uses:** stages 01–03. **Produces:** `stages/04_routing.rds` (daily, monthly
+> and annual supply at the intake for the historical period and both futures).
+> **Helpers used** (in `R/calibration.R`): `calibrate_routing()`, `route()`,
+> `route_ensemble()`.
+
+```{r setup, include = FALSE}
+source(here::here("R", "setup.R"))
+start_stage("04_routing")
+load_stage("01_site_supply")   # aoi, gauge_site, gauge_area_km2
+load_stage("02_observations")  # gauge_q
+load_stage("03_climate_wbm")   # wbm, gauge_wbm, hock_coef
+```
+
+## Step 1. Fit routing settings at the gauge
+
+The four settings are:
+
+| Setting | Meaning |
+| --- | --- |
+| `tau_q` | how many days the quick store takes to drain |
+| `tau_s` | how many days the slow store takes to drain |
+| `vs` | fraction of runoff that goes to the slow store |
+| `loss` | fraction lost to deep groundwater (never reaches the gauge) |
+
+The fit tries `r cfg$routing$n_samples` random settings, refines the best one,
+and scores each by the mean of KGE on flow and KGE on log flow. The first two
+thirds of the gauge record are used to fit; the rest checks the fit on years
+the model has not seen (validation).
+
+```{r calibrate}
+if (is_auto(cfg$routing$params)) {
+  # --- 1. Automatic fit --------------------------------------------------------
+  routing_fit <- cache_download(paste0("routing_fit_", gauge_site, "_hock", hock_coef),
+    calibrate_routing(gauge_wbm, gauge_q, n_samples = cfg$routing$n_samples,
+                      n_behavioral = cfg$routing$n_behavioral))
+  routing_params <- routing_fit$params
+  for (p in names(routing_params))
+    log_decision(paste0("routing_", p), signif(routing_params[[p]], 3),
+                 "fitted to the gauge (mean of KGE and log-flow KGE, calibration years)")
+  log_decision("routing_cal_years", paste(range(routing_fit$split$cal), collapse = "-"), "first two thirds of complete water years")
+  log_decision("routing_val_years", paste(range(routing_fit$split$val), collapse = "-"), "remaining complete water years")
+} else {
+  # --- 1b. Settings given in park.yml ------------------------------------------
+  routing_params <- list(tau_q = cfg$routing$tau_q, tau_s = cfg$routing$tau_s, vs = cfg$routing$vs, loss = 0)
+  obs <- gauge_q$q_in[match(gauge_wbm$date, gauge_q$date)]
+  routing_fit <- list(params = routing_params, behavioral = tibble::as_tibble(routing_params),
+                      split = list(cal = integer(), val = integer()),
+                      stats = fit_stats(route(gauge_wbm, routing_params), obs) |> dplyr::mutate(period = "all", .before = 1))
+  log_decision("routing_params", unlist(routing_params), "set in park.yml", overridden = TRUE)
+}
+save_table(routing_fit$stats, "routing_fit")
+knitr::kable(routing_fit$stats, digits = 3,
+             caption = "Fit at the gauge. KGE and NSE: 1 = perfect. PBIAS: % over (+) or under (-) prediction of total flow.")
+```
+
+## Step 2. Check the fit
+
+Modeled (blue, with the low/high range shaded) against observed (black) flow
+at the gauge. The bottom panel shows the average year: if the modeled peak
+comes early, snow is melting too soon in the model.
+
+```{r calibration_fig, fig.height = 6}
+gauge_ens <- route_ensemble(gauge_wbm, routing_params, routing_fit$behavioral) |>
+  dplyr::left_join(gauge_q |> dplyr::select(date, obs_in = q_in), by = "date") |>
+  dplyr::filter(date >= min(gauge_q$date)) |>
+  dplyr::mutate(dplyr::across(c(q_in, q_in_low, q_in_high, obs_in), ~ in_day_to_cfs(.x, gauge_area_km2)))
+
+p_ts <- ggplot(gauge_ens, aes(date)) +
+  geom_ribbon(aes(ymin = q_in_low, ymax = q_in_high), fill = pal$lightblue, alpha = 0.5) +
+  geom_line(aes(y = obs_in, color = "Observed"), linewidth = 0.4) +
+  geom_line(aes(y = q_in, color = "Modeled"), linewidth = 0.4) +
+  scale_color_manual("", values = c(Observed = "black", Modeled = pal$darkblue)) +
+  labs(x = "", y = "Discharge (cfs)", title = paste("Gauge", gauge_site, ": routed WBM runoff vs observed")) + theme_wsva()
+p_mon <- gauge_ens |>
+  dplyr::mutate(month = lubridate::month(date)) |>
+  dplyr::group_by(month) |>
+  dplyr::summarize(Observed = mean(obs_in, na.rm = TRUE), Modeled = mean(q_in), .groups = "drop") |>
+  tidyr::pivot_longer(-month) |>
+  ggplot(aes(month, value, color = name)) + geom_line(linewidth = 1) + geom_point() +
+  scale_x_continuous(breaks = 1:12) + scale_y_log10() +
+  scale_color_manual("", values = c(Observed = "black", Modeled = pal$darkblue)) +
+  labs(x = "Month", y = "Mean discharge (cfs, log)") + theme_wsva()
+cal_fig <- p_ts / p_mon
+save_fig(cal_fig, "routing_calibration", height = 6)
+cal_fig
+```
+
+## Step 3. Route the AOI's runoff to the intake
+
+The fitted settings are applied to the AOI's WBM runoff for the historical
+period and each future. Each future is routed after the historical record,
+so its stores start full of historical water instead of empty. Runoff depth is
+then converted to flow with the AOI's area (`r round(aoi$area_km2, 1)` km²).
+
+```{r apply}
+# --- 1. Route the historical record followed by each future -------------------
+hist_rows <- dplyr::filter(wbm, CF == "Historical")
+route_cf <- function(cf) {
+  d <- dplyr::bind_rows(hist_rows, dplyr::filter(wbm, CF == cf)) |> dplyr::arrange(date)
+  r <- route_ensemble(d, routing_params, routing_fit$behavioral)
+  dplyr::bind_cols(d, dplyr::select(r, -date))
+}
+futures <- setdiff(unique(wbm$CF), "Historical")
+routed <- purrr::map(futures, route_cf)
+
+# --- 2. Combine and convert depth (in/day) to flow and volume -----------------
+supply_daily <- dplyr::bind_rows(
+  dplyr::filter(routed[[1]], CF == "Historical"),
+  purrr::map_dfr(routed, ~ dplyr::filter(.x, CF != "Historical"))
+) |>
+  dplyr::mutate(
+    discharge_cfs      = in_day_to_cfs(q_in,      aoi$area_km2),
+    discharge_cfs_low  = in_day_to_cfs(q_in_low,  aoi$area_km2),
+    discharge_cfs_high = in_day_to_cfs(q_in_high, aoi$area_km2),
+    discharge_cf       = discharge_cfs * 86400,          # cubic feet per day
+    discharge_cf_low   = discharge_cfs_low * 86400,
+    discharge_cf_high  = discharge_cfs_high * 86400,
+    discharge_gpm      = discharge_cfs * cf_to_gal * 60,
+    year = lubridate::year(date), wy = calc_water_year(date), month = lubridate::month(date),
+    ym = lubridate::floor_date(date, "month"),
+    tmean_F = tmean_C * 9 / 5 + 32) |>
+  dplyr::filter(year > spinup_yr)
+
+# --- 3. Annual (water year) and monthly totals --------------------------------
+mean_cols <- c("tmean_C", "tmean_F", "soil_in_wbm", "discharge_cfs", "discharge_cfs_low", "discharge_cfs_high", "discharge_gpm")
+sum_cols  <- intersect(c("precip_in_wbm", "rain_in_wbm", "snow_in_wbm", "melt_in_wbm", "pet_in_wbm", "aet_in_wbm",
+                         "runoff_in_wbm", "discharge_cf", "discharge_cf_low", "discharge_cf_high"), names(supply_daily))
+
+supply_annual <- supply_daily |>
+  dplyr::group_by(CF, GCM, wy) |>
+  dplyr::summarize(n_days = dplyr::n(), dplyr::across(dplyr::any_of(mean_cols), mean),
+                   dplyr::across(dplyr::all_of(sum_cols), sum), .groups = "drop") |>
+  dplyr::filter(n_days >= 365) |>
+  dplyr::rename(year = wy)
+
+supply_monthly <- supply_daily |>
+  dplyr::group_by(CF, GCM, ym) |>
+  dplyr::summarize(dplyr::across(dplyr::any_of(mean_cols), mean),
+                   dplyr::across(dplyr::all_of(sum_cols), sum), .groups = "drop")
+
+ggplot(supply_annual, aes(year, discharge_cfs, color = CF, fill = CF)) +
+  geom_ribbon(aes(ymin = discharge_cfs_low, ymax = discharge_cfs_high), alpha = 0.25, color = NA) +
+  geom_line() + scale_color_cf() + scale_fill_cf() +
+  labs(x = "Water year", y = "Mean annual discharge at the intake (cfs)", title = system_name) + theme_wsva()
+```
+
+## Step 4. Seasonal supply: historical vs mid-century
+
+The key supply figure: average flow at the intake by month. Late summer and
+fall are when supply is lowest and demand is still high.
+
+```{r seasonal}
+seasonal <- supply_daily |>
+  dplyr::filter((CF == "Historical" & in_hist(year)) | (CF != "Historical" & in_fut(year))) |>
+  dplyr::group_by(CF, month) |>
+  dplyr::summarize(discharge_cfs = mean(discharge_cfs), low = mean(discharge_cfs_low),
+                   high = mean(discharge_cfs_high), .groups = "drop")
+save_table(seasonal, "seasonal_discharge")
+seasonal_fig <- ggplot(seasonal, aes(month, discharge_cfs, color = CF, fill = CF)) +
+  geom_ribbon(aes(ymin = low, ymax = high), alpha = 0.2, color = NA) +
+  geom_line(linewidth = 1) + scale_x_continuous(breaks = 1:12) +
+  scale_color_cf() + scale_fill_cf() +
+  labs(x = "Month", y = "Mean discharge (cfs)",
+       title = paste0("Historical ", hist_yrs[1], "-", hist_yrs[2], " vs futures ", fut_yrs[1], "-", fut_yrs[2])) +
+  theme_wsva()
+save_fig(seasonal_fig, "seasonal_discharge")
+seasonal_fig
+```
+
+## Decisions made in this stage
+
+```{r decisions}
+show_decisions()
+```
+
+```{r save, include = FALSE}
+save_stage("04_routing", supply_daily = supply_daily, supply_annual = supply_annual,
+           supply_monthly = supply_monthly, routing_params = routing_params,
+           routing_stats = routing_fit$stats)
+```

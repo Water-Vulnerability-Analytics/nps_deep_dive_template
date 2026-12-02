@@ -1,0 +1,159 @@
+---
+title: "06 Supply and demand"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+---
+
+> **What this stage does.** Puts supply (stage 04) and demand (stage 05)
+> side by side as a demand-to-supply ratio (D:S), by year and by month, and,
+> when the tank size is known, simulates the storage tank month by month.
+>
+> **How to read D:S.** D:S is the fraction of the available water the system
+> needs. D:S ≥ 0.2 marks high stress; D:S ≥ 1 means demand exceeds supply.
+> Historical statistics use the baseline window and futures use mid-century.
+>
+> **Uses:** stages 01, 04 and 05. **Produces:** `stages/06_supply_demand.rds`.
+> Demand is a placeholder until real use rates are set (see stage 05), so
+> these ratios show how the method works rather than a final result.
+
+```{r setup, include = FALSE}
+source(here::here("R", "setup.R"))
+start_stage("06_supply_demand")
+load_stage("01_site_supply")   # tank_gal, modules
+load_stage("04_routing")       # supply_annual, supply_monthly
+load_stage("05_demand")        # annual_use, monthly_use
+```
+
+## Step 1. Annual D:S
+
+Annual demand divided by annual supply, for each water year. The "stress"
+ratio pairs high demand with low supply.
+
+```{r annual_ds}
+DS_annual <- supply_annual |>
+  dplyr::select(CF, year, discharge_cf, discharge_cf_low, discharge_cf_high) |>
+  dplyr::inner_join(annual_use |> dplyr::select(CF, year, use_low_cf, use_mid_cf, use_high_cf), by = c("CF", "year")) |>
+  dplyr::mutate(DS = use_mid_cf / discharge_cf,
+                DS_stress = use_high_cf / discharge_cf_low,
+                window = (CF == "Historical" & in_hist(year)) | (CF != "Historical" & in_fut(year)))
+
+DS_stats <- DS_annual |>
+  dplyr::filter(window) |>
+  dplyr::group_by(CF) |>
+  dplyr::summarize(n_years = dplyr::n(), mean_DS = mean(DS), max_DS = max(DS),
+                   pct_years_DS_ge_0.2 = 100 * mean(DS >= 0.2), pct_years_DS_ge_1 = 100 * mean(DS >= 1),
+                   max_DS_stress = max(DS_stress), .groups = "drop")
+save_table(DS_stats, "ds_annual_stats")
+knitr::kable(DS_stats, digits = 4)
+
+ggplot(DS_annual |> dplyr::filter(year >= hist_yrs[1]), aes(year, DS, color = CF)) +
+  geom_line() + geom_point(size = 0.8) + scale_y_log10() + scale_color_cf() +
+  geom_hline(yintercept = c(0.2, 1), linetype = "dotted") +
+  labs(x = "Water year", y = "Annual D:S (log)", subtitle = "Dotted lines: high stress (0.2) and demand exceeds supply (1)") +
+  theme_wsva()
+```
+
+## Step 2. Monthly D:S
+
+Annual totals can hide a dry season: a stream can carry plenty of water over a
+year and still run low in September, when visitors are still there. The top
+panel compares mean monthly supply and demand; the bottom panel shows D:S in
+the driest year of each window for each month.
+
+```{r monthly_ds}
+DS_monthly <- supply_monthly |>
+  dplyr::mutate(year = lubridate::year(ym), month = lubridate::month(ym)) |>
+  dplyr::filter((CF == "Historical" & in_hist(year)) | (CF != "Historical" & in_fut(year))) |>
+  dplyr::left_join(monthly_use |> dplyr::filter(CF == "Historical") |>
+                     dplyr::group_by(month) |> dplyr::summarize(hist_use = mean(use_mid_cf)), by = "month") |>
+  dplyr::left_join(monthly_use |> dplyr::filter(CF != "Historical", in_fut(year)) |>
+                     dplyr::group_by(CF, month) |> dplyr::summarize(fut_use = mean(use_mid_cf), .groups = "drop"),
+                   by = c("CF", "month")) |>
+  dplyr::mutate(use_cf = ifelse(CF == "Historical", hist_use, fut_use)) |>
+  dplyr::group_by(CF, month) |>
+  dplyr::summarize(supply_cf = mean(discharge_cf), supply_cf_low = mean(discharge_cf_low),
+                   min_supply_cf = min(discharge_cf), use_cf = mean(use_cf), .groups = "drop") |>
+  dplyr::mutate(DS = use_cf / supply_cf, DS_driest_year = use_cf / min_supply_cf)
+save_table(DS_monthly, "ds_monthly")
+
+ds_fig <- (ggplot(DS_monthly, aes(month, color = CF)) +
+    geom_line(aes(y = supply_cf * cf_to_gal / 1e6), linewidth = 1) +
+    geom_line(aes(y = use_cf * cf_to_gal / 1e6), linetype = "dashed") +
+    scale_x_continuous(breaks = 1:12) + scale_y_log10() + scale_color_cf() +
+    labs(x = "", y = "Million gallons per month (log)", subtitle = "Supply (solid) and demand (dashed)") + theme_wsva()) /
+  (ggplot(DS_monthly, aes(month, DS_driest_year, color = CF)) +
+    geom_hline(yintercept = c(0.2, 1), linetype = "dotted") +
+    geom_line(linewidth = 1) + geom_point() + scale_x_continuous(breaks = 1:12) + scale_color_cf() +
+    labs(x = "Month", y = "D:S in the driest year") + theme_wsva())
+save_fig(ds_fig, "ds_monthly", height = 6)
+ds_fig
+```
+
+## Step 3. Tank mass balance (module: tank)
+
+Each month the tank gains supply and loses demand; it cannot hold more than
+its capacity, and any demand it cannot meet is a deficit. The run starts with
+a full tank and carries the level from month to month. The stress case pairs
+high demand with low supply.
+
+```{r tank, eval = modules$tank}
+log_decision("tank_start", "full", "tank starts full at the start of the record")
+tank_inputs <- supply_monthly |>
+  dplyr::mutate(year = lubridate::year(ym), month = lubridate::month(ym)) |>
+  dplyr::inner_join(monthly_use |> dplyr::select(CF, year, month, use_low_cf, use_mid_cf, use_high_cf),
+                    by = c("CF", "year", "month"))
+
+calc_storage <- function(sup, dem, cap) {
+  level <- deficit <- numeric(length(sup)); cur <- cap
+  for (i in seq_along(sup)) {
+    pot <- cur + sup[i] - dem[i]
+    cur <- max(0, min(cap, pot)); level[i] <- cur; deficit[i] <- max(0, -pot)
+  }
+  data.frame(level = level, deficit = deficit)
+}
+
+run_tank <- function(cf) {
+  x <- tank_inputs |> dplyr::filter(CF %in% c("Historical", cf)) |> dplyr::arrange(ym)
+  mid  <- calc_storage(x$discharge_cf * cf_to_gal,     x$use_mid_cf * cf_to_gal,  tank_gal)
+  hi_s <- calc_storage(x$discharge_cf_low * cf_to_gal, x$use_high_cf * cf_to_gal, tank_gal)
+  x |> dplyr::mutate(run = cf, level_gal = mid$level, deficit_gal = mid$deficit,
+                     level_gal_stress = hi_s$level, deficit_gal_stress = hi_s$deficit)
+}
+tank <- purrr::map_dfr(setdiff(unique(tank_inputs$CF), "Historical"), run_tank)
+
+tank_stats <- tank |>
+  dplyr::filter((CF == "Historical" & in_hist(year)) | (CF != "Historical" & in_fut(year))) |>
+  dplyr::distinct(CF, ym, .keep_all = TRUE) |>
+  dplyr::group_by(CF) |>
+  dplyr::summarize(months = dplyr::n(), months_with_deficit = sum(deficit_gal > 0),
+                   months_with_deficit_stress = sum(deficit_gal_stress > 0),
+                   min_level_pct = 100 * min(level_gal) / tank_gal,
+                   min_level_pct_stress = 100 * min(level_gal_stress) / tank_gal, .groups = "drop")
+save_table(tank_stats, "tank_stats")
+knitr::kable(tank_stats, digits = 1)
+
+tank_fig <- tank |>
+  dplyr::filter(year >= hist_yrs[1]) |>
+  dplyr::distinct(CF, ym, .keep_all = TRUE) |>
+  ggplot(aes(ym, level_gal_stress / tank_gal * 100, color = CF)) +
+  geom_line(linewidth = 0.4) + scale_color_cf() +
+  labs(x = "", y = "Tank level (% of capacity)",
+       subtitle = paste0("Stress case: high demand, low supply. Capacity ", format(tank_gal, big.mark = ","), " gal")) +
+  theme_wsva()
+save_fig(tank_fig, "tank_storage")
+tank_fig
+```
+
+## Decisions made in this stage
+
+```{r decisions}
+show_decisions()
+```
+
+```{r save, include = FALSE}
+if (!exists("tank_stats")) tank_stats <- NULL
+save_stage("06_supply_demand", DS_annual = DS_annual, DS_stats = DS_stats,
+           DS_monthly = DS_monthly, tank_stats = tank_stats)
+```
