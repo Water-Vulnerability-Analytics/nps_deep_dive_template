@@ -1,0 +1,260 @@
+---
+title: "03 Climate and water balance"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+---
+
+> **What this stage does.** Downloads daily climate for the AOI (gridMET for
+> 1979 to the last full year, MACA projections for the future), runs the NPS water
+> balance model (WBM) to turn climate into snow, evapotranspiration and
+> runoff, and picks the two climate futures used in the rest of the report.
+>
+> **Why.** Supply depends on how much precipitation becomes runoff and when.
+> The WBM does that bookkeeping every day. Running it on many climate models
+> and keeping a wetter and a drier one brackets the range of plausible futures.
+>
+> **Uses:** stages 01 and 02. **Produces:** `stages/03_climate_wbm.rds`
+> (daily WBM output for the historical period and the two futures, the
+> fitted snowmelt coefficient, the selected climate futures).
+>
+> **Helpers used** (in `R/climate.R` and `R/calibration.R`):
+> `download_hist_climate()`, `download_future_climate()`, `run_wbm()`
+> (wraps `npswbm::run_NPS_WBM_points()`), `calibrate_routing()`,
+> `wbm_differentials()`, `pick_cfs()` (wraps `npswava::select_cfs_deep_dive()`).
+>
+> **Run time:** the first run downloads all 26 climate models (about an hour).
+> Downloads are cached, so later runs take under a minute.
+
+```{r setup, include = FALSE}
+source(here::here("R", "setup.R"))
+start_stage("03_climate_wbm")
+load_stage("01_site_supply")   # aoi, gauge_basin, skill_region, ...
+load_stage("02_observations")  # gauge_q
+```
+
+## Step 1. Climate models
+
+MACA downscales 20 global climate models (GCMs). The template uses the 13 that
+are also in the NPS WBM gridded dataset, each under two emissions scenarios
+(RCP 4.5 and 8.5): 26 projections in all. The skill table ranks how well each
+GCM reproduces past climate in this region.
+
+```{r gcms}
+all_cfs <- cache_download(paste0("gcm_skill_", skill_region), gcm_skill(skill_region))
+log_decision("gcms", length(wbm_gcms), "13 GCMs in both MACA and the NPS WBM dataset, RCP 4.5 and 8.5")
+knitr::kable(dplyr::filter(all_cfs, GCM %in% wbm_gcms) |> dplyr::arrange(Rank) |> utils::head(26))
+```
+
+## Step 2. Historical climate (gridMET)
+
+gridMET is a ~4 km daily grid. Each cell that touches the polygon is
+downloaded and weighted by how much of it falls inside, for both the supply
+AOI and the gauge basin (used for calibration in Step 4).
+
+```{r clim_hist}
+# --- 1. Download (1979 is the WBM spin-up year) -------------------------------
+hist_start <- paste0(spinup_yr, "-01-01"); hist_stop <- paste0(hist_end, "-12-31")
+h_aoi   <- cache_download("clim_hist_aoi", download_hist_climate(aoi, "supply_aoi", hist_start, hist_stop))
+h_gauge <- cache_download(paste0("clim_hist_gauge_", gauge_site),
+                          download_hist_climate(gauge_basin, "gauge_basin", hist_start, hist_stop))
+
+# --- 2. Grid cell centres: the WBM runs once per cell -------------------------
+pts_aoi <- clim_points(h_aoi$clim); pts_gauge <- clim_points(h_gauge$clim)
+log_decision("gridmet_cells_aoi", nrow(pts_aoi), "gridMET cells intersecting the supply AOI")
+
+ggplot() +
+  geom_sf(data = h_gauge$grid, fill = NA, color = pal$gold) +
+  geom_sf(data = h_aoi$grid, fill = NA, color = "red") +
+  geom_sf(data = gauge_basin, fill = pal$gold, alpha = 0.2) +
+  geom_sf(data = aoi, fill = pal$lightblue, alpha = 0.5) +
+  labs(title = "gridMET cells: supply AOI (red) and gauge basin (gold)") + theme_wsva()
+```
+
+What the historical climate looks like over the AOI (area-weighted):
+
+```{r clim_hist_fig, fig.height = 5}
+aoi_daily <- h_aoi$clim |>
+  dplyr::group_by(date) |>
+  dplyr::summarize(ppt_in = weighted.mean(ppt_mm, area_weight) / 25.4,
+                   tmean_C = weighted.mean(tmean_C, area_weight), .groups = "drop")
+aoi_annual <- aoi_daily |>
+  dplyr::mutate(wy = calc_water_year(date)) |>
+  dplyr::filter(wy > spinup_yr, wy <= hist_end) |>
+  dplyr::group_by(wy) |>
+  dplyr::summarize(ppt_in = sum(ppt_in), tmean_C = mean(tmean_C), .groups = "drop")
+aoi_monthly <- aoi_daily |>
+  dplyr::mutate(month = lubridate::month(date), year = lubridate::year(date)) |>
+  dplyr::filter(in_hist(year)) |>
+  dplyr::group_by(year, month) |>
+  dplyr::summarize(ppt_in = sum(ppt_in), tmean_C = mean(tmean_C), .groups = "drop") |>
+  dplyr::group_by(month) |>
+  dplyr::summarize(ppt_in = mean(ppt_in), tmean_C = mean(tmean_C), .groups = "drop")
+
+(ggplot(aoi_annual, aes(wy, ppt_in)) + geom_col(fill = pal$lightblue) +
+    labs(x = "Water year", y = "Precipitation (in)", title = "Historical climate over the AOI (gridMET)") + theme_wsva()) /
+  (ggplot(aoi_monthly, aes(month)) + geom_col(aes(y = ppt_in), fill = pal$lightblue) +
+     geom_line(aes(y = tmean_C), color = pal$orange, linewidth = 1) +
+     geom_hline(yintercept = 0, linetype = "dotted") +
+     scale_x_continuous(breaks = 1:12) +
+     labs(x = "Month", y = "Precip (in, bars) / mean temp (C, line)",
+          subtitle = paste0("Monthly means, ", hist_yrs[1], "-", hist_yrs[2])) + theme_wsva())
+```
+
+## Step 3. Future climate (MACA)
+
+The same grid cells, `r hist_end + 1`–`r fut_end`, for all 26 projections.
+Each projection is cached on its own, so if the MACA server drops a connection,
+rerunning the stage downloads only the ones that are missing.
+
+```{r clim_fut}
+clim_fut <- download_future_climate(aoi, "supply_aoi", wbm_gcms,
+                                    start = paste0(hist_end + 1, "-01-01"),
+                                    end = paste0(fut_end, "-12-31"), pts = pts_aoi)
+```
+
+## Step 4. Snowmelt coefficient (Hock)
+
+**What it is.** The WBM melts snow at a rate set by temperature, day length
+and the Hock coefficient. A higher coefficient melts snow faster and earlier.
+
+**How it is chosen.** The WBM is run over the gauge basin with each candidate
+value. Each run is routed (see stage 04) and compared with observed flow.
+The score averages the Kling-Gupta efficiency (KGE, 1 = perfect) on flow and
+on log flow, so both the snowmelt peak and the late-summer low flow count.
+
+```{r hock}
+# --- 1. One WBM run + quick routing fit per candidate -------------------------
+hock_grid <- unlist(cfg$wbm$hock_grid)
+hock_fits <- cache_download(paste0("hock_fits_", gauge_site), {
+  purrr::map_dfr(hock_grid, function(h) {
+    w <- run_wbm(h_gauge$clim, pts_gauge, gauge_basin, h_gauge$grid, h, cfg$wbm$PET_Method)
+    fit <- calibrate_routing(w, gauge_q, n_samples = 100, n_behavioral = 5)
+    fit$stats |> dplyr::mutate(hock_coef = h, .before = 1)
+  })
+}) |>
+  dplyr::mutate(score = (KGE + KGE_log) / 2)
+
+# --- 2. Keep the best calibration score (park.yml can override) ---------------
+hock_coef <- decide("wbm_hock_coef", cfg$wbm$hock_coef,
+  "grid search against the gauge: best calibration score (mean of KGE and log-flow KGE)",
+  hock_fits |> dplyr::filter(period == "calibration") |> dplyr::slice_max(score, n = 1) |> dplyr::pull(hock_coef))
+
+ggplot(hock_fits, aes(hock_coef, score, color = period)) +
+  geom_line() + geom_point(size = 2) +
+  geom_vline(xintercept = hock_coef, linetype = "dashed") +
+  scale_color_manual("", values = c(calibration = pal$darkblue, validation = pal$orange)) +
+  labs(x = "Hock coefficient", y = "Fit score (1 = perfect)",
+       title = paste("Chosen Hock coefficient:", hock_coef)) + theme_wsva()
+
+# --- 3. Keep the gauge-basin WBM run with the chosen coefficient (for stage 04)
+gauge_wbm <- cache_download(paste0("wbm_gauge_hock", hock_coef),
+  run_wbm(h_gauge$clim, pts_gauge, gauge_basin, h_gauge$grid, hock_coef, cfg$wbm$PET_Method))
+```
+
+## Step 5. Water balance for the supply AOI
+
+The WBM runs once for the historical period, then each future starts from
+the historical end state (snowpack and soil moisture) so there is no jump at
+the hand-off.
+
+```{r wbm}
+# --- 1. Historical run (ret_final_cond keeps the end state) ------------------
+hist_wbm <- cache_download(paste0("wbm_hist_aoi_hock", hock_coef),
+  run_wbm(h_aoi$clim, pts_aoi, aoi, h_aoi$grid, hock_coef, cfg$wbm$PET_Method, ret_final_cond = TRUE))
+
+# --- 2. Future runs, started from the historical end state (use_final) -------
+fut_wbm <- cache_download(paste0("wbm_fut_aoi_hock", hock_coef),
+  run_wbm(clim_fut, pts_aoi, aoi, h_aoi$grid, hock_coef, cfg$wbm$PET_Method,
+          use_final = TRUE, param_list = hist_wbm[[2]]))
+
+wbm_all <- dplyr::bind_rows(hist_wbm[[1]], fut_wbm) |>
+  dplyr::left_join(all_cfs, by = "GCM")
+```
+
+Where the water goes in an average historical year: precipitation falls as
+rain or snow, snow melts in spring, and what is not used by plants (AET)
+leaves the soil as runoff.
+
+```{r wbm_fig, fig.height = 4.5}
+wbm_clim <- wbm_all |>
+  dplyr::filter(GCM == "GridMET", in_hist(lubridate::year(date))) |>
+  dplyr::mutate(year = lubridate::year(date), month = lubridate::month(date)) |>
+  dplyr::group_by(year, month) |>
+  dplyr::summarize(dplyr::across(c(rain_in_wbm, snow_in_wbm, melt_in_wbm, aet_in_wbm, runoff_in_wbm), sum),
+                   snowpack_in_wbm = mean(snowpack_in_wbm), .groups = "drop") |>
+  dplyr::group_by(month) |>
+  dplyr::summarize(dplyr::across(-year, mean), .groups = "drop")
+save_table(wbm_clim, "wbm_monthly_historical")
+
+wbm_clim |>
+  tidyr::pivot_longer(-month) |>
+  dplyr::mutate(name = factor(name,
+    levels = c("rain_in_wbm", "snow_in_wbm", "snowpack_in_wbm", "melt_in_wbm", "aet_in_wbm", "runoff_in_wbm"),
+    labels = c("Rain", "Snowfall", "Snowpack (mean)", "Snowmelt", "AET", "Runoff"))) |>
+  ggplot(aes(month, value, color = name)) + geom_line(linewidth = 1) + geom_point() +
+  scale_x_continuous(breaks = 1:12) +
+  labs(x = "Month", y = "Inches per month", color = "",
+       title = paste0("Historical water balance over the AOI, ", hist_yrs[1], "-", hist_yrs[2])) +
+  theme_wsva()
+```
+
+## Step 6. Climate futures
+
+For each of the 26 projections, compare mid-century (`r fut_yrs[1]`–`r fut_yrs[2]`)
+with the historical baseline (`r hist_yrs[1]`–`r hist_yrs[2]`). Among the
+projections that warm more than most, the template keeps the one with the
+largest precipitation increase (**Wetter**, "Hot Wet") and the largest decrease
+(**Drier**, "Hot Dry").
+
+```{r cfs, fig.height = 6}
+# --- 1. Future minus baseline for every projection ----------------------------
+future_differentials <- wbm_differentials(wbm_all) |>
+  dplyr::left_join(all_cfs, by = "GCM")
+save_table(future_differentials, "gcm_differentials")
+
+# --- 2. Pick Hot Wet and Hot Dry ----------------------------------------------
+cf_pick <- pick_cfs(future_differentials, skill_region)
+selected_cfs <- cf_pick$cfs
+log_decision("cf_drier",  selected_cfs$GCM[selected_cfs$CF == "Drier"],  paste("Hot Dry from", cf_pick$rule))
+log_decision("cf_wetter", selected_cfs$GCM[selected_cfs$CF == "Wetter"], paste("Hot Wet from", cf_pick$rule))
+save_fig(cf_pick$plot, "climate_future_selection", height = 6)
+cf_pick$plot
+
+future_differentials |>
+  dplyr::inner_join(selected_cfs, by = "GCM") |>
+  dplyr::select(CF, GCM, delta_tmean_C, delta_precip_in, delta_runoff_in, delta_aet_in) |>
+  save_table("selected_cf_deltas") |>
+  knitr::kable(digits = 2, col.names = c("Future", "GCM", "Change in temp (C)", "Change in precip (in/yr)",
+                                         "Change in runoff (in/yr)", "Change in AET (in/yr)"))
+```
+
+```{r subset}
+# --- 3. Keep the historical run and the two selected futures ------------------
+wbm <- wbm_all |>
+  dplyr::left_join(selected_cfs, by = "GCM") |>
+  dplyr::mutate(CF = ifelse(GCM == "GridMET", "Historical", CF)) |>
+  tidyr::drop_na(CF) |>
+  dplyr::arrange(CF, date)
+
+ggplot(wbm |> dplyr::mutate(wy = calc_water_year(date)) |> dplyr::filter(wy > spinup_yr, wy <= fut_end) |>
+         dplyr::group_by(CF, wy) |> dplyr::summarize(runoff_in = sum(runoff_in_wbm), .groups = "drop"),
+       aes(wy, runoff_in, color = CF)) +
+  geom_line() + scale_color_cf() +
+  labs(x = "Water year", y = "Annual WBM runoff (in)", title = "Runoff from the AOI: historical and the two futures") +
+  theme_wsva()
+```
+
+## Decisions made in this stage
+
+```{r decisions}
+show_decisions()
+```
+
+```{r save, include = FALSE}
+save_stage("03_climate_wbm", wbm = wbm, gauge_wbm = gauge_wbm, hock_coef = hock_coef,
+           hock_fits = hock_fits, selected_cfs = selected_cfs, all_cfs = all_cfs,
+           future_differentials = future_differentials,
+           clim_hist = h_aoi$clim, clim_fut_selected = dplyr::filter(clim_fut, GCM %in% selected_cfs$GCM))
+```

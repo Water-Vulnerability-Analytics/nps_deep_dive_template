@@ -1,0 +1,211 @@
+---
+title: "05 Demand"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+---
+
+> **What this stage does.** Estimates how much water the system needs, now and
+> in the future, from park visitation.
+>
+> **How.** (1) Monthly visitation from NPS IRMA. (2) A logistic curve that
+> lets visitation grow but level off at a ceiling. (3) A model that adds
+> temperature, because warmer years bring more visitors. (4) That model run
+> with each future's temperatures. (5) Visitors × the system's share of park
+> visitors × gallons per visitor.
+>
+> **Placeholder warning.** The default gallons per visitor (0.84–2.5) come
+> from CEBR, a day-use monument. Systems with campgrounds, lodging or housing
+> use far more per visitor. Replace `use_per_visitor_gal` and `system_share`
+> in `park.yml` with metered or reported use when they are available.
+>
+> **Uses:** stages 01 and 04. **Produces:** `stages/05_demand.rds` (annual
+> and monthly demand for the historical period and both futures).
+
+```{r setup, include = FALSE}
+source(here::here("R", "setup.R"))
+start_stage("05_demand")
+load_stage("01_site_supply")   # system_share
+load_stage("04_routing")       # supply_annual (annual temperature for each future)
+```
+
+## Step 1. Observed visitation
+
+```{r visitation}
+# --- 1. Monthly visitation (recreation + non-recreation) ----------------------
+visitors <- cache_download("visitation",
+  npswavacore::get_unit_visitation(units = park_code, startYear = spinup_yr, endYear = hist_end)) |>
+  dplyr::mutate(ym = lubridate::ym(paste0(Year, "-", Month)),
+                TotalVisitors = RecreationVisitors + NonRecreationVisitors,
+                TotalVisitors = ifelse(TotalVisitors == 0, NA, TotalVisitors),
+                month = lubridate::month(ym)) |>
+  dplyr::select(ym, month, TotalVisitors)
+
+# --- 2. Annual totals (complete years only) -----------------------------------
+visitors_an <- visitors |>
+  dplyr::mutate(year = lubridate::year(ym)) |>
+  dplyr::group_by(year) |>
+  dplyr::summarize(n = sum(!is.na(TotalVisitors)), TotalVisitors = sum(TotalVisitors, na.rm = TRUE), .groups = "drop") |>
+  dplyr::filter(n == 12)
+
+# --- 3. Share of the year's visitors in each month (used to spread demand) ----
+monthly_fraction <- visitors |>
+  dplyr::group_by(month) |>
+  dplyr::summarize(TV_mean = mean(TotalVisitors, na.rm = TRUE), .groups = "drop") |>
+  dplyr::mutate(fraction = TV_mean / sum(TV_mean))
+save_table(monthly_fraction, "visitation_monthly_fraction")
+
+(ggplot(visitors_an, aes(year, TotalVisitors / 1e6)) + geom_line() + geom_point() +
+    labs(x = "", y = "Million visitors", title = paste(park_code, "annual visitation")) + theme_wsva()) |
+  (ggplot(monthly_fraction, aes(month, 100 * fraction)) + geom_col(fill = pal$teal) +
+     scale_x_continuous(breaks = 1:12) + labs(x = "Month", y = "% of annual visitors") + theme_wsva())
+```
+
+## Step 2. Visitation ceiling (logistic)
+
+Visitation cannot grow forever (roads, parking, lodging). A logistic curve
+rises and then levels off at a ceiling K. The true ceiling is unknown, so
+three are tried, as multiples of the highest year on record; the middle one
+is used in Step 3.
+
+```{r logistic}
+# --- 1. Three ceilings --------------------------------------------------------
+K_mult <- unlist(cfg$demand$K_multipliers)
+K <- setNames(K_mult * max(visitors_an$TotalVisitors), c("low", "mid", "high"))
+log_decision("visitation_K", round(K), paste0(paste(K_mult, collapse = "/"), " x the maximum observed annual visitation"))
+
+# --- 2. Fit a logistic curve for each ceiling (several start values are tried) -
+logistic_mod <- function(K_limit, r, t0, year) K_limit / (1 + exp(-r * (year - t0)))
+fit_logistic <- function(K_limit) {
+  starts <- expand.grid(r = c(0.02, 0.05, 0.1), t0 = c(1980, 2000, 2020))
+  for (i in seq_len(nrow(starts))) {
+    f <- tryCatch(nls(TotalVisitors ~ logistic_mod(K_limit, r, t0, year), data = visitors_an,
+                      start = as.list(starts[i, ])), error = function(e) NULL)
+    if (!is.null(f)) return(f)
+  }
+  stop("Logistic visitation model did not converge for K = ", K_limit)
+}
+vis_logistic <- lapply(K, fit_logistic)
+logistic_pop <- function(year) logistic_mod(K[["mid"]], coef(vis_logistic$mid)["r"], coef(vis_logistic$mid)["t0"], year)
+
+ggplot() +
+  geom_point(data = visitors_an, aes(year, TotalVisitors)) +
+  geom_line(data = tibble::tibble(year = 1980:fut_end) |>
+              dplyr::mutate(low = predict(vis_logistic$low, newdata = data.frame(year = year)),
+                            mid = predict(vis_logistic$mid, newdata = data.frame(year = year)),
+                            high = predict(vis_logistic$high, newdata = data.frame(year = year))) |>
+              tidyr::pivot_longer(-year),
+            aes(year, value, linetype = name)) +
+  labs(x = "", y = "Annual visitors", linetype = "Ceiling", title = "Logistic visitation models") + theme_wsva()
+```
+
+## Step 3. Add temperature
+
+A model of annual visitors from the year, the logistic trend and mean annual
+temperature over the AOI. Its R² says how much of the year-to-year variation
+it explains; a low value means visitation here is not very sensitive to
+temperature, and the projection mostly follows the logistic trend.
+
+```{r annual_model}
+hist_climate <- supply_annual |>
+  dplyr::filter(CF == "Historical") |>
+  dplyr::select(year, tmean_F)
+
+vis_mod_dat <- visitors_an |>
+  dplyr::left_join(hist_climate, by = "year") |>
+  dplyr::mutate(pop = logistic_pop(year)) |>
+  tidyr::drop_na(tmean_F)
+
+vis_mod <- mgcv::gam(TotalVisitors ~ year + tmean_F + pop, data = vis_mod_dat)
+vis_mod_dat$pred <- predict(vis_mod, newdata = vis_mod_dat)
+log_decision("visitation_model_R2", round(summary(vis_mod)$r.sq, 2), "annual GAM: visitors ~ year + tmean_F + logistic trend")
+
+ggplot(vis_mod_dat, aes(year)) +
+  geom_line(aes(y = TotalVisitors, color = "Observed")) +
+  geom_line(aes(y = pred, color = "Modeled")) +
+  scale_color_manual("", values = c(Observed = "black", Modeled = "tomato")) +
+  labs(x = "", y = "Annual visitors", title = paste0("Annual model, R² = ", round(summary(vis_mod)$r.sq, 2))) +
+  theme_wsva()
+```
+
+## Step 4. Projected visitation
+
+The model is run with each future's annual temperature. Projections are
+smoothed with an 11-year rolling mean. (CEBR fitted a second logistic curve
+here, which does not always converge without hand-tuning.)
+
+```{r projection}
+# --- 1. Predict with each future's temperature (with 95% interval) ------------
+vis_proj <- supply_annual |>
+  dplyr::filter(CF != "Historical", year > hist_end) |>
+  dplyr::select(CF, year, tmean_F) |>
+  dplyr::mutate(pop = logistic_pop(year))
+pr <- predict(vis_mod, newdata = vis_proj, se.fit = TRUE)
+
+# --- 2. Smooth with an 11-year rolling mean -----------------------------------
+vis_proj <- vis_proj |>
+  dplyr::mutate(vis = as.numeric(pr$fit), vis_low = vis - 1.96 * as.numeric(pr$se.fit),
+                vis_high = vis + 1.96 * as.numeric(pr$se.fit)) |>
+  dplyr::group_by(CF) |>
+  dplyr::arrange(year, .by_group = TRUE) |>
+  dplyr::mutate(dplyr::across(c(vis, vis_low, vis_high), ~ zoo::rollmean(.x, 11, fill = "extend"))) |>
+  dplyr::ungroup()
+
+annual_visitation <- dplyr::bind_rows(
+  visitors_an |> dplyr::transmute(CF = "Historical", year, vis = TotalVisitors, vis_low = vis, vis_high = vis),
+  vis_proj |> dplyr::select(CF, year, vis, vis_low, vis_high))
+save_table(annual_visitation, "visitation_projection")
+
+vis_fig <- ggplot(annual_visitation, aes(year, vis, color = CF, fill = CF)) +
+  geom_ribbon(aes(ymin = vis_low, ymax = vis_high), alpha = 0.2, color = NA) +
+  geom_line(linewidth = 1) + scale_color_cf() + scale_fill_cf() +
+  labs(x = "", y = paste(park_code, "annual visitors")) + theme_wsva()
+save_fig(vis_fig, "visitation_projection")
+vis_fig
+```
+
+## Step 5. Water demand
+
+Demand served by this system = park visitors × system share
+(`r system_share`) × gallons per visitor (low, mid and high). Annual demand is
+spread across months by the share of visitors in each month (Step 1).
+
+```{r demand}
+# --- 1. Gallons per visitor (park.yml) ----------------------------------------
+use_gal <- unlist(cfg$demand$use_per_visitor_gal)
+use_gal <- c(low = use_gal[1], mid = mean(use_gal), high = use_gal[2])
+log_decision("use_per_visitor_gal", round(use_gal, 2), "park.yml default range (CEBR, day use; placeholder); mid = mean")
+
+# --- 2. Annual demand (cubic feet) --------------------------------------------
+annual_use <- annual_visitation |>
+  dplyr::mutate(sys_vis   = vis * system_share,
+                use_low_cf  = sys_vis * use_gal[["low"]]  * gal_to_cf,
+                use_mid_cf  = sys_vis * use_gal[["mid"]]  * gal_to_cf,
+                use_high_cf = sys_vis * use_gal[["high"]] * gal_to_cf)
+
+# --- 3. Monthly demand --------------------------------------------------------
+monthly_use <- annual_use |>
+  tidyr::crossing(monthly_fraction |> dplyr::select(month, fraction)) |>
+  dplyr::mutate(ym = as.Date(paste(year, month, 1, sep = "-")),
+                dplyr::across(c(use_low_cf, use_mid_cf, use_high_cf), ~ .x * fraction)) |>
+  dplyr::select(CF, ym, year, month, use_low_cf, use_mid_cf, use_high_cf)
+
+annual_use |>
+  dplyr::filter(year %in% c(hist_end, 2050, 2070)) |>
+  dplyr::mutate(use_mid_gal_per_day = use_mid_cf * cf_to_gal / 365) |>
+  dplyr::select(CF, year, vis, sys_vis, use_mid_gal_per_day) |>
+  knitr::kable(digits = 0, format.args = list(big.mark = ","),
+               col.names = c("Future", "Year", "Park visitors", "Visitors served", "Mid demand (gal/day)"))
+```
+
+## Decisions made in this stage
+
+```{r decisions}
+show_decisions()
+```
+
+```{r save, include = FALSE}
+save_stage("05_demand", annual_visitation = annual_visitation, annual_use = annual_use,
+           monthly_use = monthly_use, use_gal = use_gal, monthly_fraction = monthly_fraction)
+```

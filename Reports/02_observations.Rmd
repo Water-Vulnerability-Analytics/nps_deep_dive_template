@@ -1,0 +1,141 @@
+---
+title: "02 Observations"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+---
+
+> **What this stage does.** Downloads observed data near the supply: daily
+> streamflow at the calibration gauge (split into baseflow and quickflow), and,
+> when switched on, NOAA weather stations and USGS groundwater levels.
+>
+> **Why.** Observations are the check on the models. The gauge record is used
+> in stages 03 and 04 to fit snowmelt and routing; its shape (when flow peaks,
+> how low it gets in late summer) is what the modeled supply should reproduce.
+>
+> **Uses:** `stages/01_site_supply.rds`. **Produces:** `stages/02_observations.rds`
+> (daily and annual gauge flow, NOAA and groundwater summaries).
+
+```{r setup, include = FALSE}
+source(here::here("R", "setup.R"))
+start_stage("02_observations")
+load_stage("01_site_supply")   # gauge, gauge_area_km2, supply, modules, ...
+```
+
+## Step 1. Gauge discharge
+
+Daily mean discharge (USGS parameter 00060) for gauge `r gauge_site`,
+`r gauge$station_nm`. Flow is also converted to a depth over the gauged area
+(inches per day), the same units as model runoff, so the two can be compared.
+
+```{r gauge_q}
+# --- 1. Download daily values -------------------------------------------------
+gauge_q_raw <- cache_download(paste0("gauge_q_", gauge_site),
+  suppressWarnings(dataRetrieval::readNWISdv(siteNumbers = gauge_site, parameterCd = "00060")))
+
+# --- 2. Tidy: cfs and inches/day over the gauged area -------------------------
+gauge_q <- gauge_q_raw |>
+  dplyr::transmute(date = as.Date(Date), q_cfs = X_00060_00003) |>
+  dplyr::filter(!is.na(q_cfs)) |>
+  dplyr::arrange(date) |>
+  dplyr::mutate(q_in = cfs_to_in_day(q_cfs, gauge_area_km2),
+                wy = calc_water_year(date))
+
+# --- 3. Baseflow separation (Eckhardt filter) ---------------------------------
+# Baseflow is the slow, groundwater-fed part of streamflow that carries the
+# stream through late summer.
+gauge_q$baseflow_cfs <- baseflow_eckhardt(gauge_q$q_cfs)$bf
+
+log_decision("gauge_record", paste(range(gauge_q$date), collapse = " to "), "USGS daily values")
+
+# --- 4. Annual summary (complete water years only) ----------------------------
+gauge_q_an <- gauge_q |>
+  dplyr::group_by(wy) |>
+  dplyr::summarize(n = dplyr::n(), mean_cfs = mean(q_cfs), peak_cfs = max(q_cfs),
+                   bfi = sum(baseflow_cfs) / sum(q_cfs), runoff_in = sum(q_in), .groups = "drop") |>
+  dplyr::filter(n >= 330)
+save_table(gauge_q_an, "gauge_annual")
+knitr::kable(gauge_q_an, digits = 2,
+             col.names = c("Water year", "Days", "Mean cfs", "Peak cfs", "Baseflow index", "Runoff (in)"))
+```
+
+The top panel is the full record; the bottom panel overlays every water year
+(log scale) so the timing of snowmelt and the late-summer low flow stand out.
+
+```{r gauge_fig, fig.height = 6}
+doy_q <- gauge_q |>
+  dplyr::mutate(wday = as.numeric(date - as.Date(paste0(wy - 1, "-10-01"))) + 1) |>
+  dplyr::filter(wy %in% gauge_q_an$wy)
+
+p_q <- ggplot(gauge_q, aes(date)) +
+  geom_line(aes(y = q_cfs, color = "Discharge")) +
+  geom_line(aes(y = baseflow_cfs, color = "Baseflow")) +
+  scale_color_manual("", values = c(Discharge = pal$darkblue, Baseflow = pal$orange)) +
+  labs(x = "", y = "cfs", title = gauge$station_nm) + theme_wsva()
+p_doy <- ggplot(doy_q, aes(wday, q_cfs, group = wy)) +
+  geom_line(alpha = 0.4, color = pal$darkblue) +
+  stat_summary(aes(group = 1), fun = median, geom = "line", linewidth = 1.2) +
+  scale_y_log10() + labs(x = "Day of water year (1 = Oct 1)", y = "cfs (log)",
+                         subtitle = "Each water year (thin) and the median (thick)") + theme_wsva()
+gauge_fig <- p_q / p_doy
+save_fig(gauge_fig, "gauge_discharge", height = 6)
+gauge_fig
+```
+
+## Step 2. NOAA weather stations (module: noaa)
+
+Stations within 10 km of the intake. Their records are context for the
+gridMET climate used in stage 03.
+
+```{r noaa, eval = modules$noaa}
+noaa <- tryCatch(
+  cache_download("noaa", get_noaa(sf::st_buffer(supply[1, ], 10000), park_code, startDate = "1979-01-01")),
+  error = function(e) { message("NOAA download failed: ", conditionMessage(e)); NULL })
+
+if (!is.null(noaa) && nrow(noaa) > 0) {
+  # Raw NOAA units: precipitation in tenths of mm, temperature in tenths of C
+  noaa_an <- noaa |>
+    sf::st_drop_geometry() |>
+    dplyr::mutate(year = lubridate::year(date)) |>
+    dplyr::group_by(name, year) |>
+    dplyr::summarize(n = dplyr::n(), prcp_in = sum(prcp, na.rm = TRUE) * 0.1 / 25.4,
+                     tmax_C = mean(tmax, na.rm = TRUE) * 0.1, .groups = "drop") |>
+    dplyr::filter(n >= 330)
+  save_table(noaa_an, "noaa_annual")
+  print(ggplot(noaa_an, aes(year, prcp_in, color = name)) + geom_line() + geom_point() +
+          labs(x = "", y = "Annual precipitation (in)", color = "") + theme_wsva())
+} else {
+  noaa_an <- NULL
+}
+```
+
+## Step 3. Groundwater levels (module: groundwater)
+
+Runs for spring and groundwater sources: USGS field measurements of water
+level at wells within 10 km.
+
+```{r groundwater, eval = modules$groundwater}
+gw_sites <- list_nwis(aoi = sf::st_buffer(supply[1, ], 10), dist = 10000) |>
+  dplyr::filter(data_type_cd == "gw")
+gw_levels <- if (nrow(gw_sites) > 0) {
+  cache_download("gw_levels",
+    dataRetrieval::read_waterdata_field_measurements(
+      monitoring_location_id = paste0("USGS-", unique(gw_sites$site_no)))) |>
+    sf::st_drop_geometry() |>
+    dplyr::filter(parameter_code %in% c("62611", "72019"))   # GW elevation, depth to water
+} else NULL
+```
+
+## Decisions made in this stage
+
+```{r decisions}
+show_decisions()
+```
+
+```{r save, include = FALSE}
+if (!exists("noaa_an")) noaa_an <- NULL
+if (!exists("gw_levels")) gw_levels <- NULL
+save_stage("02_observations", gauge_q = gauge_q, gauge_q_an = gauge_q_an,
+           noaa_an = noaa_an, gw_levels = gw_levels)
+```
